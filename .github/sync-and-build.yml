@@ -1,0 +1,87 @@
+name: Sync Upstream & Build MSIX
+
+on:
+  schedule:
+    # 毎日 UTC 0:00（日本時間 朝9:00）に本家の更新をチェック
+    - cron: '0 0 * * *'
+  workflow_dispatch: # 手動実行ボタン
+
+permissions:
+  contents: write # 本家の更新を自分のブランチに書き込む権限
+
+jobs:
+  sync-and-build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Sync with upstream (unchihugo/FluentFlyout)
+        id: sync
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@https://github.com"
+          git remote add upstream https://github.com
+          git fetch upstream master
+
+          # 本家と自分のブランチの差分をチェック
+          $behindCount = [int](git rev-list --count HEAD..upstream/master)
+          Write-Host "Behind upstream by $behindCount commits."
+
+          if ($behindCount -gt 0) {
+            git merge upstream/master --no-edit
+            git push origin master
+            echo "updated=true" >> $env:GITHUB_OUTPUT
+          } else {
+            echo "updated=false" >> $env:GITHUB_OUTPUT
+          }
+
+      # --- 以下、更新があった場合（または手動実行時）のみビルドを実行 ---
+
+      - name: Setup MSBuild
+        if: steps.sync.outputs.updated == 'true' || github.event_name == 'workflow_dispatch'
+        uses: microsoft/setup-msbuild@v3
+
+      - name: Restore NuGet packages
+        if: steps.sync.outputs.updated == 'true' || github.event_name == 'workflow_dispatch'
+        run: nuget restore FluentFlyout.sln
+
+      - name: Extract app version
+        if: steps.sync.outputs.updated == 'true' || github.event_name == 'workflow_dispatch'
+        run: |
+          [xml]$manifest = Get-Content 'FluentFlyoutMSIX\Package.appxmanifest'
+          $fullVersion = $manifest.Package.Identity.Version
+          $version = ($fullVersion -split '\.')[0..2] -join '.'
+          echo "APP_VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: Build & Package (MSIX)
+        if: steps.sync.outputs.updated == 'true' || github.event_name == 'workflow_dispatch'
+        run: |
+          msbuild FluentFlyoutMSIX\FluentFlyoutMSIX.wapproj `
+            /p:Configuration="GitHub Release" `
+            /p:Platform=x64 `
+            /p:UapAppxPackageBuildMode=StoreUpload `
+            /p:AppxPackageDir="$env:GITHUB_WORKSPACE\AppxPackages\\" `
+            /p:AppxPackageSigningEnabled=false
+
+      - name: Prepare installer structure
+        if: steps.sync.outputs.updated == 'true' || github.event_name == 'workflow_dispatch'
+        run: |
+          $outDir = "$env:GITHUB_WORKSPACE\InstallerOutput"
+          New-Item -ItemType Directory -Path $outDir | Out-Null
+          $testFolder = Get-ChildItem "$env:GITHUB_WORKSPACE\AppxPackages" -Directory |
+            Where-Object { $_.Name -like '*_Test' } | Select-Object -First 1
+          Move-Item $testFolder.FullName "$outDir\SystemFiles"
+          Copy-Item ".github\build-files\FluentFlyout_Installer.bat" "$outDir\"
+          Copy-Item ".github\build-files\README.txt" "$outDir\"
+
+      - name: Upload artifact
+        if: steps.sync.outputs.updated == 'true' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          name: FluentFlyout_${{ env.APP_VERSION }}_x64_Installer
+          path: InstallerOutput\
